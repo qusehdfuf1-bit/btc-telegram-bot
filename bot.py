@@ -46,6 +46,85 @@ def send(method, fields, photo=None):
     except Exception as exc:
         raise RuntimeError("Telegram request failed: " + type(exc).__name__) from None
 
+def interpret(prices, times, marks, longs, shorts, valid, i, step):
+    import numpy as np
+    mark = float(marks[i])
+    def masks(p, pct):
+        return ((prices >= p) & (prices+step <= p*(1+pct)),
+                (prices+step <= p) & (prices >= p*(1-pct)))
+    def totals(j, pct):
+        u,l=masks(marks[j],pct)
+        return float(shorts[j,u].sum()),float(longs[j,l].sum())
+    def money(v):
+        return f"${v/1e6:,.2f}M"
+    def change(a,b):
+        return f"{(a-b)/b*100:+.1f}%" if b>0 else ("신규 관측" if a>0 else "변화 없음")
+    def summary(pct):
+        u,l=totals(i,pct)
+        total=u+l
+        share=f"숏 {u/total:.1%} / 롱 {l/total:.1%}" if total>0 else "관측액 없음"
+        return f"±{pct:.0%}: 상단 {money(u)} / 하단 {money(l)} ({share})"
+    def zone(mask,values):
+        ids=np.flatnonzero(mask & (values>0))
+        if not len(ids):
+            return None
+        j=int(ids[np.argmax(values[ids])])
+        return j
+    upper,lower=masks(mark,.15)
+    up,down=totals(i,.15)
+    lines=["📊 BTC 청산 히트맵 자동 해석",
+           f"기준가격: ${mark:,.0f} | Hyperliquid",
+           f"관측 구간: {times[i]:%m/%d %H:%M} KST",
+           "", "1. 상·하단 잠재 청산액",summary(.15),summary(.03),summary(.01)]
+    if up+down>0:
+        share=up/(up+down)
+        lines.append("상단 우세" if share>=.6 else "하단 우세" if share<=.4 else "상하단 비교적 균형")
+        if min(up,down)>0:
+            lines.append(f"큰 쪽은 작은 쪽의 {max(up,down)/min(up,down):.2f}배")
+    target=times[i]-timedelta(hours=1)
+    candidates=[int(j) for j in np.flatnonzero(valid) if j<i and abs((times[j]-target).total_seconds())<=900]
+    lines+=["","2. 약 1시간 전 대비"]
+    if candidates:
+        j=min(candidates,key=lambda j:abs((times[j]-target).total_seconds()))
+        oldup,olddown=totals(j,.15)
+        lines += [f"비교 시각: {times[j]:%H:%M} → {times[i]:%H:%M} KST",
+                  f"기준가격 {(mark/marks[j]-1)*100:+.2f}%",
+                  f"상단 {money(oldup)} → {money(up)} ({change(up,oldup)})",
+                  f"하단 {money(olddown)} → {money(down)} ({change(down,olddown)})",
+                  "각 시점 기준가 ±15% 비교: 가격 이동에 따라 집계 범위도 달라짐."]
+        for name,arr,mask in [("숏",shorts,upper),("롱",longs,lower)]:
+            diff=arr[i]-arr[j]
+            for label,sign in [("증가",1),("감소",-1)]:
+                k=zone(mask,sign*diff)
+                if k is not None:
+                    lines.append(f"{name} 최대 {label}: ${prices[k]:,.0f}~${prices[k]+step:,.0f} ({money(abs(diff[k]))})")
+        lines.append("같은 가격 버킷의 변화이며 신규 진입·청산 발생을 직접 입증하지 않음.")
+    else:
+        lines.append("비교 가능한 1시간 전 스냅샷 없음.")
+    lines+=["","3. 상승·하락 시나리오"]
+    distances=[]
+    for name,arr,mask,side in [("상승",shorts,upper,1),("하락",longs,lower,-1)]:
+        k=zone(mask,arr[i])
+        if k is None:
+            lines.append(f"{name}: 관측된 주요 구간 없음")
+            continue
+        edge=prices[k] if side>0 else prices[k]+step
+        distance=abs(edge/mark-1)*100
+        distances.append((distance,name))
+        lines.append(f"{name}: ${prices[k]:,.0f}~${prices[k]+step:,.0f} ({distance:.2f}% 거리, {money(arr[i,k])})")
+        lines.append("도달 시 숏 청산으로 상승 변동성 확대 가능." if side>0 else "도달 시 롱 청산으로 하락 변동성 확대 가능.")
+        ids=np.flatnonzero(mask & (arr[i]>0))
+        n=int(ids[0] if side>0 else ids[-1])
+        near=prices[n] if side>0 else prices[n]+step
+        lines.append(f"가장 가까운 관측 구간: ${near:,.0f} ({abs(near/mark-1)*100:.2f}%, {money(arr[i,n])})")
+    lines+=["","4. 종합 판단"]
+    if len(distances)==2:
+        lines.append(f"최대 밀집 구간 중 {min(distances)[1]} 쪽이 더 가까움." if abs(distances[0][0]-distances[1][0])>0.01 else "최대 밀집 구간까지의 거리가 비슷함.")
+    lines += ["청산액은 가격 방향의 예측 확률이 아님. 가격 도달 여부 및 실제 청산 규모는 불확실.",
+              "추적 포지션 잠재 명목액 기준; 전체 거래소 데이터 아님. 구간 경계에 걸친 버킷 제외.",
+              "Data by Blockmetric · https://blockmetric.io/"]
+    return "\n".join(lines)
+
 def main():
     import io
     import numpy as np
@@ -133,5 +212,8 @@ def main():
     )
     send("sendPhoto", {"chat_id":CHAT,"caption":caption}, image.getvalue())
     print("Heatmap photo delivered")
+    analysis = interpret(prices, times, marks, longs, shorts, valid, i, step)
+    send("sendMessage", {"chat_id": CHAT, "text": analysis})
+    print("Heatmap analysis delivered")
 if __name__ == "__main__":
     main()
