@@ -186,6 +186,45 @@ def market_report():
                 lines.append("현물 CVD는 선물 CVD를 대체하지 않음.")
         except Exception as e:
             lines.append(f"{label}: 조회 불가 ({type(e).__name__})")
+    # Independent OKX fallback; never combine venues as if identical.
+    if oi_delta is None or cvd is None:
+        lines += ["","보완 데이터: OKX BTC 파생상품"]
+        def okx(path):
+            r=get("https://www.okx.com/api/v5/"+path)
+            if r.get("code")!="0":
+                raise ValueError("OKX API rejected request")
+            return sorted(r["data"],key=lambda row:int(row[0]))
+        def err(e):
+            return f"HTTP {e.code}" if isinstance(e,urllib.error.HTTPError) else type(e).__name__
+        try:
+            rows=okx("rubik/stat/contracts/open-interest-volume?ccy=BTC&period=1H")
+            a,b=rows[-2:]
+            old,new=float(a[1]),float(b[1])
+            if not (math.isfinite(old) and math.isfinite(new) and old>0 and new>=0 and int(b[0])-int(a[0])==3600000 and 0<=now.timestamp()*1000-int(b[0])<=7200000):
+                raise ValueError("Invalid OI history")
+            lines.append(f"OKX BTC 합산 파생 OI 명목액 1시간 변화: {(new/old-1)*100:+.2f}% (가격 변동 영향 포함)")
+        except Exception as e:
+            lines.append("OKX OI 조회 불가 ("+err(e)+")")
+        try:
+            rows=okx("rubik/stat/taker-volume?ccy=BTC&instType=CONTRACTS&period=1H")
+            # Exclude the current hour even if the API includes a partial bar.
+            boundary=int(now.timestamp()//3600)*3600000
+            bars=[r for r in rows if int(r[0])<boundary][-24:]
+            if len(bars)!=24 or any(int(b[0])-int(a[0])!=3600000 for a,b in zip(bars,bars[1:])) or int(bars[-1][0])!=boundary-3600000:
+                raise ValueError("Incomplete hourly series")
+            volumes=[(float(r[1]),float(r[2])) for r in bars]
+            if not all(math.isfinite(s) and math.isfinite(b) and s>=0 and b>=0 for s,b in volumes):
+                raise ValueError("Invalid taker volume")
+            for label,vs in [("1시간",volumes[-1:]),("24시간",volumes)]:
+                sell=sum(s for s,b in vs); buy=sum(b for s,b in vs)
+                if buy+sell<=0:
+                    lines.append(f"OKX {label} CVD: 거래량 없음")
+                else:
+                    # Normalize so no cross-venue volume-unit assumption is needed.
+                    lines.append(f"OKX {label} 정규화 CVD: {(buy-sell)/(buy+sell)*100:+.2f}% (순공격 거래량 / 전체)")
+            lines.append("OKX 합산 파생상품 지표는 Binance BTCUSDT 선물과 범위가 다름.")
+        except Exception as e:
+            lines.append("OKX CVD 조회 불가 ("+err(e)+")")
     lines += ["","3. 종합 해석"]
     if oi_delta is not None and cvd is not None and price_delta is not None:
         if oi_delta>0 and cvd>0 and price_delta>0:
@@ -201,7 +240,7 @@ def market_report():
     if funding is not None:
         lines.append("Hyperliquid 펀딩비는 청산 맵과 함께 참고하되, 부호만으로 과열이나 가격 방향을 확정하지 않음.")
     lines.append("청산 맵의 상·하단 밀집 가격은 조건부 변동성 구간. CVD는 지정 기간 누적값이며 전체 시장 합산이 아님.")
-    lines.append("출처: Hyperliquid 공개 API / Binance 공개 API")
+    lines.append("출처: Hyperliquid / Binance / OKX 공개 API")
     return "\n".join(lines)
 
 def main():
