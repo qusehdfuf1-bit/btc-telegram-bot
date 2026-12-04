@@ -25,7 +25,14 @@ jobs:
           restore-keys: |
             btc-heatmap-state-v1-
       - run: pip install numpy matplotlib
+      - name: Check actual liquidations
+        env:
+          BLOCKMETRIC_API_KEY: ${{ secrets.BLOCKMETRIC_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python actual_liquidations.py
       - name: Monitor or send heatmap
+        if: ${{ !cancelled() }}
         env:
           BLOCKMETRIC_API_KEY: ${{ secrets.BLOCKMETRIC_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -33,7 +40,7 @@ jobs:
           REPORT_MODE: ${{ (github.event_name == 'workflow_dispatch' || github.event.schedule == '3 * * * *') && 'full' || 'watch' }}
         run: python bot.py
       - uses: actions/cache/save@v4
-        if: success() && hashFiles('.heatmap-state.json') != ''
+        if: always() && !cancelled() && hashFiles('.heatmap-state.json') != ''
         with:
           path: .heatmap-state.json
           key: btc-heatmap-state-v1-${{ github.run_id }}-${{ github.run_attempt }}
