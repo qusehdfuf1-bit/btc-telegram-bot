@@ -2,9 +2,13 @@ name: BTC heatmap
 on:
   workflow_dispatch:
   schedule:
-    - cron: '13 * * * *'
+    - cron: '3 * * * *'
+    - cron: '8,13,18,23,28,33,38,43,48,53,58 * * * *'
 permissions:
   contents: read
+concurrency:
+  group: btc-heatmap
+  cancel-in-progress: false
 jobs:
   send:
     runs-on: ubuntu-latest
@@ -14,19 +18,22 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Check configuration
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: |
-          if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
-            echo "Add both Telegram repository secrets first."
-            exit 1
-          fi
+      - uses: actions/cache/restore@v4
+        with:
+          path: .heatmap-state.json
+          key: btc-heatmap-state-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            btc-heatmap-state-v1-
       - run: pip install numpy matplotlib
-      - name: Send heatmap
+      - name: Monitor or send heatmap
         env:
           BLOCKMETRIC_API_KEY: ${{ secrets.BLOCKMETRIC_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          REPORT_MODE: ${{ (github.event_name == 'workflow_dispatch' || github.event.schedule == '3 * * * *') && 'full' || 'watch' }}
         run: python bot.py
+      - uses: actions/cache/save@v4
+        if: success() && hashFiles('.heatmap-state.json') != ''
+        with:
+          path: .heatmap-state.json
+          key: btc-heatmap-state-v1-${{ github.run_id }}-${{ github.run_attempt }}
