@@ -315,25 +315,41 @@ def main():
     image=io.BytesIO()
     fig.savefig(image,format="png",dpi=140,facecolor=fig.get_facecolor())
     plt.close(fig)
-    def top(values, mask):
-        idx=np.flatnonzero(mask & (values>0))
-        idx=idx[np.argsort(values[idx])[::-1]][:3]
-        return "\n".join(f"${prices[j]:,.0f} ~ ${prices[j]+step:,.0f} | ${values[j]/1e6:,.2f}M" for j in idx) or "해당 범위 데이터 없음"
+    upper = (prices >= mark) & (prices+step <= mark*1.15)
+    lower = (prices+step <= mark) & (prices >= mark*.85)
+    def money(v):
+        return f"${v/1e6:,.2f}M"
+    def row(j, values, side):
+        edge = prices[j] if side == "short" else prices[j]+step
+        return f"${prices[j]:,.0f}~${prices[j]+step:,.0f} | {money(values[j])} ({(edge/mark-1)*100:+.2f}%)"
+    def top(values, mask, side):
+        ids = np.flatnonzero(mask & (values>0))
+        ids = ids[np.argsort(values[ids])[::-1]][:3]
+        return "\n".join(row(j, values, side) for j in ids) or "관측 없음"
+    def near(values, mask, side):
+        edge = prices if side == "short" else prices+step
+        ids = np.flatnonzero(mask & (values>0) & (abs(edge/mark-1)<=.01))
+        if not len(ids):
+            return "1% 이내 관측 없음"
+        j = ids[np.argmin(abs(edge[ids]-mark))]
+        return row(j, values, side)
+    up = float(shorts[i,upper].sum())
+    down = float(longs[i,lower].sum())
+    total = up+down
+    verdict = ("상단 우세" if up/total>=.6 else "하단 우세" if up/total<=.4 else "비슷") if total>0 else "관측 없음"
+    ratio = f"상단 {up/total:.0%} / 하단 {down/total:.0%}" if total>0 else "비율 없음"
     caption = (
-        f"BTC 24시간 청산 히트맵 (Hyperliquid)\n"
-        f"기준가격: ${mark:,.0f}\n"
-        f"데이터 시각: {stamp.astimezone(timezone(timedelta(hours=9))):%m/%d %H:%M} KST\n"
-        f"🔴 상단 숏 청산 밀집 TOP 3\n{top(shorts[i],band & (prices>=mark))}\n"
-        f"🟢 하단 롱 청산 밀집 TOP 3\n{top(longs[i],band & (prices+step<=mark))}\n"
-        "기준가 ±15% 범위, 추적 포지션의 잠재 청산액이며 실제 발생액 아님.\n"
-        "Data by Blockmetric · https://blockmetric.io/"
+        f"📊 BTC 청산 맵 | {stamp.astimezone(timezone(timedelta(hours=9))):%m/%d %H:%M} KST\n"
+        f"현재 기준가: ${mark:,.0f}\n\n"
+        f"🔴 상단 숏 청산 TOP 3\n{top(shorts[i],upper,'short')}\n\n"
+        f"🟢 하단 롱 청산 TOP 3\n{top(longs[i],lower,'long')}\n\n"
+        f"⚡ 근접 청산 (현재가 1% 이내)\n숏: {near(shorts[i],upper,'short')}\n롱: {near(longs[i],lower,'long')}\n\n"
+        f"⚖️ {verdict} | {ratio}\n"
+        f"상단 {money(up)} / 하단 {money(down)}\n"
+        "Hyperliquid ±15% 잠재 청산액. 근접 구간은 고배율 확정 아님. 방향 예측 아님.\n"
+        "M=백만 달러 | Data by Blockmetric"
     )
     send("sendPhoto", {"chat_id":CHAT,"caption":caption}, image.getvalue())
-    print("Heatmap photo delivered")
-    analysis = interpret(prices, times, marks, longs, shorts, valid, i, step)
-    send("sendMessage", {"chat_id": CHAT, "text": analysis})
-    print("Heatmap analysis delivered")
-    send("sendMessage", {"chat_id": CHAT, "text": market_report()})
-    print("Market report delivered")
+    print("Compact heatmap delivered")
 if __name__ == "__main__":
     main()
