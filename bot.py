@@ -125,6 +125,85 @@ def interpret(prices, times, marks, longs, shorts, valid, i, step):
               "Data by Blockmetric · https://blockmetric.io/"]
     return "\n".join(lines)
 
+def market_report():
+    import math
+    def get(url, payload=None):
+        req=urllib.request.Request(url, data=json.dumps(payload).encode() if payload is not None else None, headers={"Content-Type":"application/json","User-Agent":"PersonalBTCBot/1.0"})
+        with urllib.request.urlopen(req,timeout=20) as r:
+            return json.load(r)
+    now=datetime.now(timezone.utc)
+    lines=["📈 BTC 파생·현물 수급 종합 분석",f"조회: {now.astimezone(timezone(timedelta(hours=9))):%m/%d %H:%M} KST"]
+    funding=None
+    oi_delta=None
+    price_delta=None
+    cvd=None
+    try:
+        meta,ctx=get("https://api.hyperliquid.xyz/info",{"type":"metaAndAssetCtxs"})
+        k=next(i for i,a in enumerate(meta["universe"]) if a["name"]=="BTC")
+        a=ctx[k]
+        oi=float(a["openInterest"]); mark=float(a["markPx"]); funding=float(a["funding"])
+        if not all(map(math.isfinite,[oi,mark,funding])) or oi<0 or mark<=0:
+            raise ValueError("Invalid market context")
+        lines += ["","1. Hyperliquid BTC 무기한 선물",
+                  f"미결제약정: {oi:,.2f} BTC (약 ${oi*mark/1e6:,.2f}M)",
+                  f"현재 펀딩비: {funding*100:+.5f}% / 1시간",
+                  "롱이 숏에 지급" if funding>0 else "숏이 롱에 지급" if funding<0 else "펀딩비 중립"]
+    except Exception as e:
+        funding=None
+        lines += ["","1. Hyperliquid OI·펀딩비 조회 실패 ("+type(e).__name__+")"]
+    try:
+        rows=get("https://fapi.binance.com/futures/data/openInterestHist?symbol=BTCUSDT&period=1h&limit=3")
+        rows=sorted(rows,key=lambda r:int(r["timestamp"]))
+        a,b=rows[-2:]
+        old,new=float(a["sumOpenInterest"]),float(b["sumOpenInterest"])
+        if not (old>0 and new>=0 and math.isfinite(new) and math.isfinite(old) and int(b["timestamp"])-int(a["timestamp"])==3600000 and 0<=now.timestamp()*1000-int(b["timestamp"])<=7200000):
+            raise ValueError("Invalid OI history")
+        oi_delta=(new/old-1)*100
+        lines += [f"Binance 선물 OI 1시간 변화: {oi_delta:+.2f}% ({new:,.2f} BTC)", "OI 증가는 포지션 총량 증가이며 롱·숏 방향 자체는 알 수 없음."]
+    except Exception as e:
+        lines += ["Binance 선물 OI 1시간 변화: 조회 불가 ("+type(e).__name__+")"]
+    lines += ["","2. CVD (공격적 매수량 − 매도량)"]
+    for label,url in [("Binance 선물","https://fapi.binance.com/fapi/v1/klines"),("Binance 현물","https://data-api.binance.vision/api/v3/klines")]:
+        try:
+            rows=get(url+"?symbol=BTCUSDT&interval=5m&limit=290")
+            closed=sorted([r for r in rows if int(r[6])<now.timestamp()*1000],key=lambda r:int(r[0]))
+            bars=closed[-288:]
+            if len(bars)!=288 or any(int(b[0])-int(a[0])!=300000 for a,b in zip(bars,bars[1:])) or now.timestamp()*1000-int(bars[-1][6])>600000:
+                raise ValueError("Incomplete or stale candles")
+            deltas=[]
+            for r in bars:
+                total,buy=float(r[5]),float(r[9])
+                if not (math.isfinite(total) and math.isfinite(buy) and 0<=buy<=total):
+                    raise ValueError("Invalid volumes")
+                deltas.append(2*buy-total)
+            h=sum(deltas[-12:]); day=sum(deltas)
+            p=(float(bars[-1][4])/float(bars[-12][1])-1)*100
+            lines += [f"{label}: 1시간 {h:+,.2f} BTC / 24시간 {day:+,.2f} BTC",
+                      f"1시간 가격 {p:+.2f}% | "+("공격적 매수 우세" if h>0 else "공격적 매도 우세" if h<0 else "균형")]
+            if label=="Binance 선물":
+                cvd=h; price_delta=p
+            if label=="Binance 현물" and cvd is None:
+                lines.append("현물 CVD는 선물 CVD를 대체하지 않음.")
+        except Exception as e:
+            lines.append(f"{label}: 조회 불가 ({type(e).__name__})")
+    lines += ["","3. 종합 해석"]
+    if oi_delta is not None and cvd is not None and price_delta is not None:
+        if oi_delta>0 and cvd>0 and price_delta>0:
+            lines.append("Binance 선물: 가격·OI·CVD 동반 상승. 신규 위험 노출 증가와 공격적 매수 우세가 동반됨.")
+        elif oi_delta>0 and cvd<0 and price_delta<0:
+            lines.append("Binance 선물: 가격 하락·OI 증가·CVD 감소. 신규 위험 노출 증가와 공격적 매도 우세가 동반됨.")
+        elif oi_delta<0:
+            lines.append("Binance 선물: OI 감소. 포지션 축소가 관측되나 청산과 자발적 종료는 구분 불가.")
+        else:
+            lines.append("Binance 선물 지표 방향이 혼재하여 뚜렷한 수급 방향을 단정하기 어려움.")
+    else:
+        lines.append("동일 거래소 선물 OI 변화·CVD·가격 자료가 충분하지 않아 결합 방향 판단 보류.")
+    if funding is not None:
+        lines.append("Hyperliquid 펀딩비는 청산 맵과 함께 참고하되, 부호만으로 과열이나 가격 방향을 확정하지 않음.")
+    lines.append("청산 맵의 상·하단 밀집 가격은 조건부 변동성 구간. CVD는 지정 기간 누적값이며 전체 시장 합산이 아님.")
+    lines.append("출처: Hyperliquid 공개 API / Binance 공개 API")
+    return "\n".join(lines)
+
 def main():
     import io
     import numpy as np
@@ -215,5 +294,7 @@ def main():
     analysis = interpret(prices, times, marks, longs, shorts, valid, i, step)
     send("sendMessage", {"chat_id": CHAT, "text": analysis})
     print("Heatmap analysis delivered")
+    send("sendMessage", {"chat_id": CHAT, "text": market_report()})
+    print("Market report delivered")
 if __name__ == "__main__":
     main()
