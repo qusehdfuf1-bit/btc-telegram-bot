@@ -2,7 +2,7 @@ name: BTC heatmap
 on:
   workflow_dispatch:
   schedule:
-    - cron: '3-58/5 * * * *'
+    - cron: '17 * * * *'
 permissions:
   contents: read
 concurrency:
