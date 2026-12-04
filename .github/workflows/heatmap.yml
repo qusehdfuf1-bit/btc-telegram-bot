@@ -2,8 +2,7 @@ name: BTC heatmap
 on:
   workflow_dispatch:
   schedule:
-    - cron: '3 * * * *'
-    - cron: '8,13,18,23,28,33,38,43,48,53,58 * * * *'
+    - cron: '3-58/5 * * * *'
 permissions:
   contents: read
 concurrency:
@@ -31,13 +30,13 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python actual_liquidations.py
-      - name: Monitor or send heatmap
+      - name: Send heatmap every run
         if: ${{ !cancelled() }}
         env:
           BLOCKMETRIC_API_KEY: ${{ secrets.BLOCKMETRIC_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          REPORT_MODE: ${{ (github.event_name == 'workflow_dispatch' || github.event.schedule == '3 * * * *') && 'full' || 'watch' }}
+          REPORT_MODE: 'full'
         run: python bot.py
       - uses: actions/cache/save@v4
         if: always() && !cancelled() && hashFiles('.heatmap-state.json') != ''
