@@ -47,43 +47,91 @@ def send(method, fields, photo=None):
         raise RuntimeError("Telegram request failed: " + type(exc).__name__) from None
 
 def main():
-    now = datetime.now(timezone(timedelta(hours=9))).strftime("%Y-%m-%d %H:%M KST")
-    caption = f"BTC 청산 히트맵 페이지 | {now}\nCoinGlass 화면 (표시 기간 및 종목은 이미지에서 확인)\n{URL}"
-    photo = None
-    print("Testing Telegram connection")
+    import io
+    import numpy as np
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import matplotlib.dates as mdates
+    from matplotlib.ticker import FuncFormatter
+    from matplotlib.colors import PowerNorm
+
     send("getMe", {})
     send("getChat", {"chat_id": CHAT})
-    print("Telegram token and chat verified")
-    try:
-        from playwright.sync_api import sync_playwright
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            page = browser.new_page(viewport={"width": 1400, "height": 1000}, device_scale_factor=1)
-            response = page.goto(URL, wait_until="domcontentloaded", timeout=60000)
-            if not response or response.status >= 400:
-                print("CoinGlass HTTP status:", response.status if response else "no response")
-                raise RuntimeError("Page unavailable")
-            page.wait_for_timeout(12000)
-            body = page.locator("body").inner_text(timeout=10000).lower()
-            if any(x in body for x in ["verify you are human", "access denied", "just a moment", "checking your browser"]):
-                raise RuntimeError("Access restricted")
-            canvases = page.locator("canvas")
-            for i in range(canvases.count()):
-                canvas = canvases.nth(i)
-                bounds = canvas.bounding_box()
-                if bounds and bounds["width"] >= 500 and bounds["height"] >= 250 and ("liquidation" in body or "heatmap" in body):
-                    canvas.scroll_into_view_if_needed()
-                    photo = page.screenshot(timeout=15000)
-                    break
-            browser.close()
-    except Exception as exc:
-        print("Heatmap capture unavailable:", type(exc).__name__)
-    if not photo:
-        print("No verified chart; sending source link only.")
-    if photo:
-        send("sendPhoto", {"chat_id": CHAT, "caption": caption}, photo)
+    key = os.getenv("BLOCKMETRIC_API_KEY", "").strip()
+    hours = 24
+    endpoint = "https://api.blockmetric.io/v1/heatmap/BTC?tf=15m&hours=24&cells=sides&venue=hyperliquid"
+    headers = {"Accept": "application/json", "User-Agent": "PersonalBTCBot/1.0"}
+    if key:
+        headers["Authorization"] = "Bearer " + key
     else:
-        send("sendMessage", {"chat_id": CHAT, "text": f"BTC 청산 맵 | {now}\n자동 이미지 수집을 확인하지 못했습니다. 원본에서 확인하세요.\n{URL}"})
-        print("Source link sent; image not verified.")
+        headers["X-Blockmetric-Access"] = "public"
+    try:
+        with urllib.request.urlopen(urllib.request.Request(endpoint, headers=headers), timeout=60) as response:
+            d = json.load(response)["data"]
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"Blockmetric HTTP {exc.code}; check API quota or access") from None
+    prices = np.asarray(d["prices"], dtype=float)
+    times = [datetime.fromisoformat(t.replace("Z", "+00:00")).astimezone(timezone(timedelta(hours=9))) for t in d["times"]]
+    marks = np.asarray(d["mark"], dtype=float)
+    longs = np.asarray(d["longCells"], dtype=float)
+    shorts = np.asarray(d["shortCells"], dtype=float)
+    valid = np.asarray(d["hasSnapshot"], dtype=bool) & np.isfinite(marks) & (marks > 0)
+    shape = (len(times), len(prices))
+    if not len(prices) or not valid.any() or longs.shape != shape or shorts.shape != shape:
+        raise RuntimeError("No usable heatmap data")
+    if not np.isfinite(longs[valid]).all() or not np.isfinite(shorts[valid]).all() or (longs[valid]<0).any() or (shorts[valid]<0).any():
+        raise RuntimeError("Invalid liquidation values")
+    i = np.flatnonzero(valid)[-1]
+    mark = marks[i]
+    snapshot = (d.get("snapshotAt") or d["times"])[i] or d.get("updatedAt") or d["times"][i]
+    stamp = datetime.fromisoformat(snapshot.replace("Z","+00:00"))
+    if datetime.now(timezone.utc)-stamp > timedelta(hours=2):
+        raise RuntimeError("Latest snapshot is over two hours old")
+    band = (prices >= mark*.85) & (prices <= mark*1.15)
+    if not band.any():
+        raise RuntimeError("No price buckets near mark")
+    grid = (longs+shorts)[:,band].copy()
+    grid[~valid,:] = np.nan
+    if not np.any(grid > 0):
+        raise RuntimeError("No positive liquidation amounts in chart range")
+    p = prices[band]
+    step = float(d["bucketSize"])
+    x = mdates.date2num(times)
+    xedges = np.r_[x, x[-1]+15/1440]
+    yedges = np.r_[p,p[-1]+step]
+    fig, ax = plt.subplots(figsize=(11,6), facecolor="#111827")
+    ax.set_facecolor("#111827")
+    mesh = ax.pcolormesh(xedges,yedges,grid.T/1e6,cmap="inferno",norm=PowerNorm(gamma=.5,vmin=0,vmax=float(np.nanmax(grid))/1e6),shading="flat")
+    ax.plot(x,np.where(valid,marks,np.nan),color="cyan",linewidth=1.3,label="Mark price")
+    ax.set_ylim(yedges[0],yedges[-1])
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%m/%d %H:%M",tz=times[0].tzinfo))
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda v,_: f"${v:,.0f}"))
+    ax.tick_params(colors="white")
+    ax.set_title("BTC liquidation heatmap | Hyperliquid | 24h (KST)",color="white")
+    ax.legend(loc="upper left")
+    cb=fig.colorbar(mesh,ax=ax,pad=.02)
+    cb.set_label("Tracked position notional (USD millions)",color="white")
+    cb.ax.tick_params(colors="white")
+    fig.text(.1,.02,"Data by Blockmetric | Source: Blockmetric Research | blockmetric.io | Potential, not executed liquidations",color="white",fontsize=8)
+    fig.tight_layout(rect=(0,.05,1,1))
+    image=io.BytesIO()
+    fig.savefig(image,format="png",dpi=140,facecolor=fig.get_facecolor())
+    plt.close(fig)
+    def top(values, mask):
+        idx=np.flatnonzero(mask & (values>0))
+        idx=idx[np.argsort(values[idx])[::-1]][:3]
+        return "\n".join(f"${prices[j]:,.0f} ~ ${prices[j]+step:,.0f} | ${values[j]/1e6:,.2f}M" for j in idx) or "해당 범위 데이터 없음"
+    caption = (
+        f"BTC 24시간 청산 히트맵 (Hyperliquid)\n"
+        f"기준가격: ${mark:,.0f}\n"
+        f"데이터 시각: {stamp.astimezone(timezone(timedelta(hours=9))):%m/%d %H:%M} KST\n"
+        f"🔴 상단 숏 청산 밀집 TOP 3\n{top(shorts[i],band & (prices>=mark))}\n"
+        f"🟢 하단 롱 청산 밀집 TOP 3\n{top(longs[i],band & (prices+step<=mark))}\n"
+        "기준가 ±15% 범위, 추적 포지션의 잠재 청산액이며 실제 발생액 아님.\n"
+        "Data by Blockmetric · https://blockmetric.io/"
+    )
+    send("sendPhoto", {"chat_id":CHAT,"caption":caption}, image.getvalue())
+    print("Heatmap photo delivered")
 if __name__ == "__main__":
     main()
