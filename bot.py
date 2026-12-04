@@ -256,8 +256,10 @@ def main():
     send("getMe", {})
     send("getChat", {"chat_id": CHAT})
     key = os.getenv("BLOCKMETRIC_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError("BLOCKMETRIC_API_KEY must be configured for five-minute polling")
     hours = 24
-    endpoint = "https://api.blockmetric.io/v1/heatmap/BTC?tf=15m&hours=24&cells=sides&venue=hyperliquid"
+    endpoint = "https://api.blockmetric.io/v1/heatmap/BTC?tf=5m&hours=24&cells=sides&venue=hyperliquid"
     headers = {"Accept": "application/json", "User-Agent": "PersonalBTCBot/1.0"}
     if key:
         headers["Authorization"] = "Bearer " + key
@@ -294,8 +296,52 @@ def main():
         raise RuntimeError("No positive liquidation amounts in chart range")
     p = prices[band]
     step = float(d["bucketSize"])
+    # Compare with previous available five-minute snapshot, without extra API calls.
+    import math
+    state_path = Path(".heatmap-state.json")
+    try:
+        state = json.loads(state_path.read_text())
+    except (OSError, ValueError):
+        state = {}
+    mode = os.getenv("REPORT_MODE", "full")
+    now = datetime.now(timezone.utc)
+    upper_watch = (prices >= mark) & (prices+step <= mark*1.01)
+    lower_watch = (prices+step <= mark) & (prices >= mark*.99)
+    alerts = []
+    def state_save():
+        state_path.write_text(json.dumps(state, ensure_ascii=False))
+    for label, values, mask in [("숏", shorts, upper_watch), ("롱", longs, lower_watch)]:
+        ids = np.flatnonzero(mask & (values[i] > 0))
+        if len(ids):
+            j = int(ids[np.argmax(values[i,ids])])
+            amount = float(values[i,j])
+            # User-adjustable thresholds; defaults are heuristics, not predictions.
+            if amount >= 10_000_000:
+                alerts.append(f"{label} ${prices[j]:,.0f}~${prices[j]+step:,.0f} | ${amount/1e6:.2f}M")
+        old_ids = np.flatnonzero(valid[:i])
+        if len(old_ids):
+            k = int(old_ids[-1])
+            elapsed = (times[i]-times[k]).total_seconds()
+            if 0 < elapsed <= 600:
+                previous = values[k]
+                delta = values[i]-previous
+                candidates = np.flatnonzero(mask & (delta>=5_000_000) & (delta>=.3*previous) & (values[i]>=10_000_000))
+                if len(candidates):
+                    j = int(candidates[np.argmax(delta[candidates])])
+                    alerts.append(f"{label} 급증 ${prices[j]:,.0f}~${prices[j]+step:,.0f} | +${delta[j]/1e6:.2f}M")
+    # One special message per 30 minutes, only for a new snapshot.
+    last_alert = float(state.get("last_alert",0))
+    fresh = -300 <= (now-stamp).total_seconds() <= 900
+    if mode=="watch":
+        if alerts and fresh and now.timestamp()-last_alert>=1800 and state.get("snapshot")!=snapshot:
+            send("sendMessage", {"chat_id":CHAT,"text":"⚡ BTC 근접 청산 주의 (1% 이내)\\n"+f"기준가 ${mark:,.0f}\\n"+"\\n".join(alerts)+"\\nHyperliquid 잠재 청산액 · M=백만 달러 · 방향 예측 아님."})
+            state["last_alert"]=now.timestamp()
+            state["snapshot"]=snapshot
+        state_save()
+        print("Watch check completed")
+        return
     x = mdates.date2num(times)
-    xedges = np.r_[x, x[-1]+15/1440]
+    xedges = np.r_[x, x[-1]+5/1440]
     yedges = np.r_[p,p[-1]+step]
     fig, ax = plt.subplots(figsize=(11,6), facecolor="#111827")
     ax.set_facecolor("#111827")
